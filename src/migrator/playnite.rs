@@ -1,11 +1,10 @@
 //! Playnite 导出数据迁移。
 
 use anyhow::{Context, Result};
-use reqwest::header::CONTENT_TYPE;
 use sea_orm::ActiveValue::{self, NotSet, Set};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, IntoActiveModel,
-    Statement, TransactionTrait,
+    ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement,
+    TransactionTrait,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -40,8 +39,6 @@ struct MigrationSummary {
 
 #[derive(Debug, Default, Serialize)]
 struct CustomData {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,7 +85,7 @@ pub async fn validate_target_schema(db: &DatabaseConnection) -> Result<()> {
         .collect();
     if !missing.is_empty() {
         return Err(anyhow::anyhow!(
-            "目标数据库不是受支持的 ReinaManager v0.29.1+ 结构，games 缺少列: {}",
+            "目标数据库不是受支持的 ReinaManager v0.34.0+ 结构，games 缺少列: {}",
             missing.join(", ")
         ));
     }
@@ -104,6 +101,13 @@ pub async fn validate_target_schema(db: &DatabaseConnection) -> Result<()> {
     if !stats_exists {
         return Err(anyhow::anyhow!("目标数据库缺少 game_statistics 表"));
     }
+
+    db.query_all(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "SELECT id, game_id, kind, source, original_url, extension, legacy_filename FROM cover_assets LIMIT 0".to_string(),
+    ))
+    .await
+    .context("目标数据库缺少 v0.34.0+ 封面资产结构，请先启动对应版本的 ReinaManager")?;
 
     Ok(())
 }
@@ -123,6 +127,8 @@ pub async fn migrate(
     let covers_root = database_file(database_url)?
         .parent()
         .context("无法获取 ReinaManager 数据目录")?
+        .parent()
+        .context("无法获取 ReinaManager 数据根目录")?
         .join("covers");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -234,7 +240,7 @@ async fn migrate_games<C: ConnectionTrait>(
             crate::log_warn!("游戏 {name} 的启动参数无法写入 ReinaManager，将忽略该参数");
         }
 
-        let mut custom_data = build_custom_data(game);
+        let custom_data = build_custom_data(game);
         let custom_data_json = serde_json::to_string(&custom_data)?;
         let inserted = reina::games::ActiveModel {
             id: NotSet,
@@ -266,13 +272,15 @@ async fn migrate_games<C: ConnectionTrait>(
         }
 
         if let Some(cover) = non_empty(&game.cover) {
-            match import_cover(client, cover, covers_root, inserted_id).await {
-                Ok((identifier, cover_file)) => {
+            match import_cover(client, cover, covers_root).await {
+                Ok((identifier, extension, cover_file)) => {
                     created_cover_files.push(cover_file);
-                    custom_data.image = Some(identifier);
-                    let mut active = inserted.into_active_model();
-                    active.custom_data = Set(Some(serde_json::to_string(&custom_data)?));
-                    active.update(db).await?;
+                    db.execute(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO cover_assets(id, game_id, kind, extension) VALUES (?, ?, 'custom', ?)",
+                        [identifier.into(), inserted_id.into(), extension.into()],
+                    ))
+                    .await?;
                 }
                 Err(error) => {
                     crate::log_warn!("游戏 {name} 的封面迁移失败，将保留游戏资料：{error}");
@@ -364,7 +372,6 @@ fn build_custom_data(game: &ExportGame) -> CustomData {
         .map(|score| f64::from(score) / 10.0);
 
     CustomData {
-        image: None,
         name,
         aliases,
         summary: non_empty_owned(&game.summary),
@@ -441,85 +448,52 @@ async fn import_cover(
     client: &reqwest::Client,
     source: &str,
     covers_root: &Path,
-    game_id: i32,
-) -> Result<(String, PathBuf)> {
-    let normalized_source = source.to_ascii_lowercase();
-    let (bytes, extension) =
-        if normalized_source.starts_with("http://") || normalized_source.starts_with("https://") {
-            download_cover(client, source).await?
-        } else {
-            read_local_cover(Path::new(source))?
-        };
-
-    let identifier = format!("{}_{}", extension, uuid::Uuid::new_v4().simple());
-    let cover_dir = covers_root.join(format!("game_{game_id}"));
-    fs::create_dir_all(&cover_dir)
-        .with_context(|| format!("无法创建封面目录: {}", cover_dir.display()))?;
-    let cover_file = cover_dir.join(format!("cover_{game_id}_{identifier}"));
-    fs::write(&cover_file, bytes)
-        .with_context(|| format!("无法写入封面文件: {}", cover_file.display()))?;
-    Ok((identifier, cover_file))
+) -> Result<(String, String, PathBuf)> {
+    let remote = source.to_ascii_lowercase().starts_with("http://")
+        || source.to_ascii_lowercase().starts_with("https://");
+    let temporary =
+        std::env::temp_dir().join(format!("reina-migrator-{}.part", uuid::Uuid::now_v7()));
+    let source = if remote {
+        let bytes = download_cover(client, source).await?;
+        if let Err(error) = fs::write(&temporary, bytes) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        temporary.clone()
+    } else {
+        PathBuf::from(source)
+    };
+    let root = covers_root.to_path_buf();
+    let result =
+        tokio::task::spawn_blocking(move || super::cover::save_custom_cover(&source, &root))
+            .await
+            .context("封面处理任务失败")
+            .and_then(|result| result);
+    if remote {
+        if let Err(error) = fs::remove_file(&temporary) {
+            crate::log_warn!("无法清理下载的临时封面 {}：{error}", temporary.display());
+        }
+    }
+    result
 }
 
-async fn download_cover(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String)> {
-    let response = client.get(url).send().await?.error_for_status()?;
+async fn download_cover(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let mut response = client.get(url).send().await?.error_for_status()?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_COVER_BYTES)
     {
-        return Err(anyhow::anyhow!("远程封面超过 20 MiB 限制"));
+        anyhow::bail!("远程封面超过 20 MiB 限制");
     }
-    let extension = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(extension_from_content_type)
-        .context("远程封面 Content-Type 不受支持")?;
-    let bytes = response.bytes().await?;
-    if bytes.len() as u64 > MAX_COVER_BYTES {
-        return Err(anyhow::anyhow!("远程封面超过 20 MiB 限制"));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            (bytes.len() + chunk.len()) as u64 <= MAX_COVER_BYTES,
+            "远程封面超过 20 MiB 限制"
+        );
+        bytes.extend_from_slice(&chunk);
     }
-    Ok((bytes.to_vec(), extension.to_string()))
-}
-
-fn read_local_cover(path: &Path) -> Result<(Vec<u8>, String)> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("无法读取本地封面: {}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(anyhow::anyhow!("本地封面不是文件: {}", path.display()));
-    }
-    if metadata.len() > MAX_COVER_BYTES {
-        return Err(anyhow::anyhow!("本地封面超过 20 MiB 限制"));
-    }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_lowercase)
-        .filter(|value| {
-            matches!(
-                value.as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-            )
-        })
-        .context("本地封面格式不受支持")?;
-    Ok((fs::read(path)?, extension))
-}
-
-fn extension_from_content_type(content_type: &str) -> Option<&'static str> {
-    match content_type
-        .split(';')
-        .next()?
-        .trim()
-        .to_lowercase()
-        .as_str()
-    {
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
-        "image/bmp" => Some("bmp"),
-        _ => None,
-    }
+    Ok(bytes)
 }
 
 fn cleanup_cover_files(files: &[PathBuf]) {
@@ -623,8 +597,8 @@ mod tests {
     async fn create_target_database(
         directory: &std::path::Path,
     ) -> (sea_orm::DatabaseConnection, String) {
-        fs::create_dir_all(directory).unwrap();
-        let database_path = directory.join("reina_manager.db");
+        fs::create_dir_all(directory.join("data")).unwrap();
+        let database_path = directory.join("data/reina_manager.db");
         let connection_url = format!("sqlite:{}?mode=rwc", database_path.display());
         let database = Database::connect(&connection_url).await.unwrap();
         database
@@ -670,6 +644,21 @@ mod tests {
                     data TEXT,
                     PRIMARY KEY (game_id, source)
                 );
+                CREATE TABLE cover_assets (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK(kind IN ('cloud', 'custom')),
+                    source TEXT,
+                    original_url TEXT,
+                    extension TEXT,
+                    legacy_filename TEXT UNIQUE,
+                    CHECK(kind = 'cloud' OR extension IS NOT NULL),
+                    CHECK((kind = 'custom' AND source IS NULL)
+                        OR (kind = 'cloud' AND source IS NOT NULL AND trim(source) <> '')),
+                    UNIQUE(game_id, kind, source)
+                );
+                CREATE UNIQUE INDEX idx_cover_assets_custom_game
+                    ON cover_assets(game_id) WHERE kind = 'custom';
                 "#,
             )
             .await
@@ -725,16 +714,90 @@ mod tests {
 
         let error = validate_target_schema(&database).await.unwrap_err();
 
-        assert!(error.to_string().contains("v0.29.1+"));
+        assert!(error.to_string().contains("v0.34.0+"));
         database.close().await.unwrap();
     }
 
     #[tokio::test]
-    async fn migrates_full_metadata_statistics_and_cover_without_sources_or_sessions() {
+    async fn rolls_back_games_assets_and_new_files_when_asset_registration_fails() {
         let directory = temporary_directory();
         let source_cover = directory.join("playnite-cover.png");
+        let (database, database_url) = create_target_database(&directory).await;
+        image::DynamicImage::new_rgb8(1, 1)
+            .save(&source_cover)
+            .unwrap();
+        let covers = directory.join("covers/custom");
+        fs::create_dir_all(&covers).unwrap();
+        let existing = covers.join("existing.jpg");
+        fs::write(&existing, b"kept").unwrap();
+        database.execute_unprepared(
+            "CREATE TRIGGER reject_asset BEFORE INSERT ON cover_assets BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+        ).await.unwrap();
+
+        assert!(
+            migrate(sample_document(&source_cover), &database, &database_url)
+                .await
+                .is_err()
+        );
+
+        for table in ["games", "game_statistics", "cover_assets"] {
+            let row = database
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    format!("SELECT COUNT(*) AS count FROM {table}"),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<i64>("", "count").unwrap(), 0);
+        }
+        assert_eq!(fs::read_dir(&covers).unwrap().count(), 1);
+        assert_eq!(fs::read(&existing).unwrap(), b"kept");
+
+        database.close().await.unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_cover_preserves_game_without_an_asset() {
+        let directory = temporary_directory();
+        let (database, database_url) = create_target_database(&directory).await;
+
+        migrate(
+            sample_document(&directory.join("missing.png")),
+            &database,
+            &database_url,
+        )
+        .await
+        .unwrap();
+
+        let row = database.query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) AS count, (SELECT COUNT(*) FROM cover_assets) AS assets FROM games".to_string(),
+        )).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<i64>("", "count").unwrap(), 1);
+        assert_eq!(row.try_get::<i64>("", "assets").unwrap(), 0);
+        assert!(!directory.join("covers").exists());
+
+        database.close().await.unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrates_full_metadata_statistics_and_cover_without_sources_or_sessions() {
+        let directory = temporary_directory().join("resources");
+        let source_cover = directory.join("playnite-cover.png");
         fs::create_dir_all(&directory).unwrap();
-        fs::write(&source_cover, b"image").unwrap();
+        image::RgbaImage::from_pixel(2000, 100, image::Rgba([40, 80, 120, 128]))
+            .save(&source_cover)
+            .unwrap();
+        // 超过旧迁移器的本地大小限制仍应压缩导入，不丢弃有效封面。
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source_cover)
+            .unwrap()
+            .set_len(21 * 1024 * 1024)
+            .unwrap();
         let (database, database_url) = create_target_database(&directory).await;
 
         validate_target_schema(&database).await.unwrap();
@@ -765,12 +828,35 @@ mod tests {
         assert_eq!(custom_data["user_rating"], 8.5);
         assert_eq!(custom_data["nsfw"], true);
         assert_eq!(custom_data["tags"].as_array().unwrap().len(), 3);
-        let image_identifier = custom_data["image"].as_str().unwrap();
+        assert!(custom_data.get("image").is_none());
+        let asset = database
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT id || '.' || extension AS custom_cover, id, kind, source FROM cover_assets WHERE game_id = 1".to_string(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let asset_id = asset.try_get::<String>("", "id").unwrap();
+        assert_eq!(
+            uuid::Uuid::parse_str(&asset_id).unwrap().get_version_num(),
+            7
+        );
+        assert_eq!(asset.try_get::<String>("", "kind").unwrap(), "custom");
+        assert_eq!(asset.try_get::<Option<String>>("", "source").unwrap(), None);
         let cover_path = directory
             .join("covers")
-            .join("game_1")
-            .join(format!("cover_1_{image_identifier}"));
-        assert!(cover_path.is_file());
+            .join("custom")
+            .join(asset.try_get::<String>("", "custom_cover").unwrap());
+        assert_eq!(cover_path.extension().unwrap(), "webp");
+        let decoded = image::open(&cover_path).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (1600, 80));
+        assert!(decoded.pixels().all(|pixel| pixel[3] == 128));
+        assert!(
+            fs::metadata(&cover_path).unwrap().len() < fs::metadata(&source_cover).unwrap().len()
+        );
+        assert_eq!(fs::metadata(&source_cover).unwrap().len(), 21 * 1024 * 1024);
+        assert!(!directory.join("data/covers").exists());
 
         let statistics = database
             .query_one(Statement::from_string(
@@ -811,9 +897,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(count.try_get::<i64>("", "count").unwrap(), 1);
+        assert_eq!(
+            fs::read_dir(directory.join("covers/custom"))
+                .unwrap()
+                .count(),
+            1
+        );
 
         database.close().await.unwrap();
-        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

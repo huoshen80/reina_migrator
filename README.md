@@ -3,7 +3,7 @@
 这是一个用于将 Whitecloud 或 Playnite 游戏数据迁移到 ReinaManager 的工具。
 
 ## 适用于
-- ReinaManager v0.29.1 及以上版本
+- 本版本适用于 ReinaManager v0.34.0 及以上版本（使用 `cover_assets` 的 UUID 封面方案）。旧版主程序请使用对应的历史迁移器版本。
 - Whitecloud v0.4.0 数据库结构
 - 由 Reina Exporter 导出的 Playnite 10 游戏库
 
@@ -56,8 +56,7 @@
 - 两种来源都按 Steam AppID 或“游戏目录＋启动文件”判重；无可用标识的游戏仍导入，再次迁移可能重复。
 - 匹配到已有游戏时，只在目标无会话且游玩时长、次数为空或零时补充统计；已有非零统计不会覆盖或累加。Whitecloud 还可用 `saveDir` 补充空的存档路径。
 - 一个标识对应多个 ReinaManager 游戏时会跳过并报告歧义。Whitecloud 来源中相同启动项的会话先合并、去重后写入；若这些来源记录的存档路径相互冲突，则不补该路径。
-- 本地或 HTTP(S) 封面会复制到 ReinaManager 的封面目录；单个封面失败不会中止游戏迁移。
-- ReinaManager v0.29.1 当前尚未把 `Playnite` 纳入“自定义游戏”筛选，但游戏仍会正常出现在全部游戏和本地游戏中。
+- 本地或 HTTP(S) 封面保存到 `<数据根目录>/covers/custom/<UUID>.<扩展名>`，并在游戏事务中登记 `cover_assets` 自定义封面关联，不再写入 `custom_data.image`；静态封面按主程序策略缩放并压缩为 WebP，动画、带需保留元数据的图片或无法安全压缩的图片保留原文件；本地封面不设文件大小拒绝门槛。导出封面为 HTTP(S) 地址时会下载后执行相同处理，远程下载上限为 20 MiB。单个封面读取失败不会中止游戏迁移，事务失败会回收本次创建的封面。
 
 Playnite 状态映射：
 

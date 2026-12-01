@@ -4,6 +4,7 @@
 
 mod backup;
 mod convert;
+mod cover;
 mod dedup;
 mod playnite;
 mod process;
@@ -129,9 +130,7 @@ pub async fn run_migration_from_to(source: MigrationSource, new_database_path: &
     crate::log_info!("连接数据库...");
     let new_db = connect_new_db(new_database_path).await?;
 
-    if matches!(source, MigrationSource::Playnite { .. }) {
-        playnite::validate_target_schema(&new_db).await?;
-    }
+    playnite::validate_target_schema(&new_db).await?;
 
     // 4. 备份新数据库
     backup::backup_database(&new_db, new_database_path).await?;
