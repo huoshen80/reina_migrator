@@ -869,6 +869,10 @@ mod tests {
         assert_eq!(statistics.try_get::<i32>("", "total_time").unwrap(), 61);
         assert_eq!(statistics.try_get::<i32>("", "session_count").unwrap(), 4);
         assert_eq!(
+            statistics.try_get::<i32>("", "last_played").unwrap(),
+            1_787_221_800
+        );
+        assert_eq!(
             statistics.try_get::<String>("", "daily_stats").unwrap(),
             "[]"
         );

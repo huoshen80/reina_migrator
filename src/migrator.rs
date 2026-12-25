@@ -25,8 +25,8 @@ use crate::db::connection::{connect_new_db, connect_old_db};
 use crate::{reina, whitecloud};
 
 use self::convert::{
-    build_custom_data_json, build_daily_stats_json, build_launch_fields, resolve_event_duration,
-    timestamp_to_date,
+    build_custom_data_json, build_daily_stats_json, build_launch_fields, record_session,
+    resolve_event_duration,
 };
 use self::dedup::{GameIdentity, ImportedStatistics, MatchResult, StatisticsSlot, TargetIndex};
 
@@ -352,7 +352,7 @@ async fn migrate_group_sessions<C: ConnectionTrait>(
     let mut session_batch = Vec::new();
     let mut total_time = 0i64;
     let mut last_played: Option<i32> = None;
-    let mut daily_stats: HashMap<String, i64> = HashMap::new();
+    let mut daily_stats = Default::default();
     let mut seen_sessions = HashSet::new();
 
     for game in games {
@@ -384,20 +384,19 @@ async fn migrate_group_sessions<C: ConnectionTrait>(
             if duration <= 0 || !seen_sessions.insert((start_time, end_time, duration)) {
                 continue;
             }
-            let date = timestamp_to_date(i64::from(start_time));
+            let date = record_session(&mut daily_stats, &chrono::Local, start_time, end_time)?;
             session_batch.push(reina::game_sessions::ActiveModel {
                 session_id: Default::default(),
                 game_id: Set(new_game_id),
                 start_time: Set(start_time),
                 end_time: Set(end_time),
                 duration: Set(duration),
-                date: Set(date.clone()),
+                date: Set(date),
             });
             total_time = total_time
                 .checked_add(i64::from(duration))
                 .ok_or_else(|| anyhow::anyhow!("Whitecloud 游戏累计时长溢出"))?;
             last_played = Some(end_time.max(last_played.unwrap_or(0)));
-            *daily_stats.entry(date).or_insert(0) += i64::from(duration);
         }
     }
     if session_batch.is_empty() {

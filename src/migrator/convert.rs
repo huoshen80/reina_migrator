@@ -2,9 +2,9 @@
 //!
 //! 纯函数，负责 Whitecloud 旧数据 → Reina 新数据的字段映射与格式转换。
 
-use anyhow::Result;
-use chrono::DateTime;
-use std::collections::HashMap;
+use anyhow::{Context, Result};
+use chrono::{NaiveDate, NaiveTime, TimeZone};
+use std::collections::BTreeMap;
 
 use crate::whitecloud;
 
@@ -48,15 +48,13 @@ pub fn build_custom_data_json(name: &Option<String>) -> Result<Option<String>> {
     }
 }
 
-/// 将每日统计 HashMap 序列化为 JSON 数组
+/// 按日期倒序输出，与 ReinaManager 的统计重建结果保持一致。
 ///
 /// 输出格式：`[{"date":"2025-05-31","playtime":108}, ...]`
-pub fn build_daily_stats_json(daily_stats: HashMap<String, i64>) -> Result<String> {
-    if daily_stats.is_empty() {
-        return Ok("{}".to_string());
-    }
+pub fn build_daily_stats_json(daily_stats: BTreeMap<NaiveDate, i64>) -> Result<String> {
     let daily_array: Vec<serde_json::Value> = daily_stats
         .into_iter()
+        .rev()
         .map(|(date, playtime)| serde_json::json!({ "date": date, "playtime": playtime }))
         .collect();
     Ok(serde_json::to_string(&daily_array)?)
@@ -64,11 +62,43 @@ pub fn build_daily_stats_json(daily_stats: HashMap<String, i64>) -> Result<Strin
 
 // ─────────────────────────── 时间 & 时长 ───────────────────────────
 
-/// Unix 时间戳 → `YYYY-MM-DD` 日期字符串
-pub fn timestamp_to_date(timestamp: i64) -> String {
-    DateTime::from_timestamp(timestamp, 0)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string())
+/// 会话日期取本地结束日，每日统计按本地午夜拆分。
+pub fn record_session<T: TimeZone>(
+    daily_stats: &mut BTreeMap<NaiveDate, i64>,
+    timezone: &T,
+    start: i32,
+    end: i32,
+) -> Result<String> {
+    let local_date = |timestamp: i32| {
+        timezone
+            .timestamp_opt(i64::from(timestamp), 0)
+            .single()
+            .map(|dt| dt.date_naive())
+            .context("无法转换会话时间")
+    };
+    let mut day = local_date(start)?;
+    let end_day = local_date(end)?;
+    let mut allocated = 0;
+    while day < end_day {
+        let next = day.succ_opt().context("会话日期超出范围")?;
+        let boundary = timezone
+            .from_local_datetime(&next.and_time(NaiveTime::MIN))
+            .earliest()
+            .with_context(|| format!("无法解析本地午夜：{next}"))?
+            .timestamp();
+        // Whitecloud 起点由整分钟时长反推，累计秒数取整可避免跨天重复舍入。
+        let cumulative = (boundary - i64::from(start) + 30) / 60;
+        if cumulative > allocated {
+            *daily_stats.entry(day).or_default() += cumulative - allocated;
+        }
+        allocated = cumulative;
+        day = next;
+    }
+    let remaining = (i64::from(end) - i64::from(start)) / 60 - allocated;
+    if remaining > 0 {
+        *daily_stats.entry(end_day).or_default() += remaining;
+    }
+    Ok(end_day.to_string())
 }
 
 /// 解析单条事件的游戏时长（分钟）
@@ -130,7 +160,36 @@ fn find_duration_from_histories(
 
 #[cfg(test)]
 mod tests {
-    use super::build_launch_fields;
+    use super::{build_daily_stats_json, build_launch_fields, record_session};
+    use chrono::{FixedOffset, TimeZone};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn records_local_end_date_and_splits_minutes_at_midnight() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let mut daily = BTreeMap::new();
+        let end = tz
+            .with_ymd_and_hms(2024, 2, 27, 0, 3, 14)
+            .unwrap()
+            .timestamp() as i32;
+        assert_eq!(
+            record_session(&mut daily, &tz, end - 27 * 60, end).unwrap(),
+            "2024-02-27"
+        );
+        assert_eq!(
+            record_session(&mut daily, &tz, end, end + 20 * 60).unwrap(),
+            "2024-02-27"
+        );
+        let stats: serde_json::Value =
+            serde_json::from_str(&build_daily_stats_json(daily).unwrap()).unwrap();
+        assert_eq!(
+            stats,
+            serde_json::json!([
+                {"date":"2024-02-27","playtime":23},
+                {"date":"2024-02-26","playtime":24}
+            ])
+        );
+    }
 
     #[test]
     fn maps_directory_and_executable_to_separate_fields() {
